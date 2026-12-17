@@ -9,6 +9,7 @@ so no separate mock backend is needed.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import Optional
 
@@ -18,17 +19,48 @@ from pydantic_ai import Agent, RunContext
 from dlens.schemas._downstream import AnalysisResult, InferResult
 
 
+def _average_ranks(values: np.ndarray) -> np.ndarray:
+    """Ranks of ``values`` (1 = smallest) with ties sharing their average rank.
+
+    The Mann-Whitney U statistic is only an unbiased AUC estimator when tied
+    scores count 0.5 toward the win count, which corresponds to assigning the
+    MEAN of the tied ordinal ranks to each tied element. Plain ordinal ranks
+    (larger rank wins outright) bias one-vs-rest AUC whenever a positive and a
+    negative sample score identically — e.g. argmax-degenerate or
+    low-precision probability outputs — and the bias can cancel or compound
+    across classes in the macro average.
+    """
+    values = np.asarray(values, dtype=np.float64)
+    order = values.argsort(kind="mergesort")  # stable: deterministic on ties
+    sorted_vals = values[order]
+    ranks = np.empty(values.size, dtype=np.float64)
+    ranks[order] = np.arange(1, values.size + 1)
+    # Replace each tied group's ordinal ranks with their common average.
+    i = 0
+    while i < values.size:
+        j = i
+        while j + 1 < values.size and sorted_vals[j + 1] == sorted_vals[i]:
+            j += 1
+        if j > i:
+            ranks[order[i : j + 1]] = (i + 1 + j + 1) / 2.0
+        i = j + 1
+    return ranks
+
+
 def _macro_auc(probs: np.ndarray, y: np.ndarray, k: int) -> Optional[float]:
-    """Macro one-vs-rest ROC AUC via the rank (Mann-Whitney) statistic."""
+    """Macro one-vs-rest ROC AUC via the rank (Mann-Whitney) statistic.
+
+    Ties in the score column are given average ranks so that each tied
+    positive/negative pair counts 0.5, matching the pairwise definition
+    ``AUC = P(pos > neg) + 0.5 * P(pos == neg)``.
+    """
     aucs: list[float] = []
     for c in range(k):
         pos = y == c
         n_pos, n_neg = int(pos.sum()), int((~pos).sum())
         if n_pos == 0 or n_neg == 0:
             continue
-        order = probs[:, c].argsort()
-        ranks = np.empty(len(y), dtype=np.float64)
-        ranks[order] = np.arange(1, len(y) + 1)
+        ranks = _average_ranks(probs[:, c])
         aucs.append((ranks[pos].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
     return float(np.mean(aucs)) if aucs else None
 
@@ -38,9 +70,63 @@ def compute_analysis(infer: InferResult, class_names: Optional[list[str]] = None
     if infer.true_labels is None:
         raise ValueError("AnalysisResult requires InferResult.true_labels to be set.")
     k = infer.num_classes
-    names = class_names or [str(i) for i in range(k)]
+    if k < 1:
+        raise ValueError(f"InferResult.num_classes must be >= 1, got {k}.")
+    if class_names is not None:
+        if len(class_names) != k:
+            raise ValueError(
+                f"class_names length ({len(class_names)}) must match InferResult.num_classes ({k})."
+            )
+        if len(set(class_names)) != len(class_names):
+            raise ValueError(
+                f"class_names must be distinct, got duplicates in {class_names!r}."
+            )
+    names = class_names if class_names is not None else [str(i) for i in range(k)]
     y = np.asarray(infer.true_labels)
     pred = np.asarray(infer.predictions)
+    if y.ndim != 1 or pred.ndim != 1:
+        raise ValueError(
+            "InferResult.true_labels and InferResult.predictions must be 1-D sequences."
+        )
+    if y.size == 0 or pred.size == 0:
+        raise ValueError("AnalysisResult requires at least one prediction and true label.")
+    if y.size != pred.size:
+        raise ValueError(
+            f"InferResult.predictions length ({pred.size}) must match "
+            f"InferResult.true_labels length ({y.size})."
+        )
+
+    for values, field_name in ((y, "true_labels"), (pred, "predictions")):
+        invalid = (values < 0) | (values >= k)
+        if np.any(invalid):
+            raise ValueError(
+                f"InferResult.{field_name} contains class indices outside "
+                f"[0, {k}): {values[invalid].tolist()}"
+            )
+
+    probs: Optional[np.ndarray] = None
+    if infer.probabilities is not None:
+        try:
+            probs = np.asarray(infer.probabilities, dtype=np.float64)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"InferResult.probabilities must have shape ({y.size}, {k})."
+            ) from exc
+        if probs.shape != (y.size, k):
+            raise ValueError(
+                f"InferResult.probabilities shape {probs.shape} must match "
+                f"({y.size}, {k})."
+            )
+        finite_mask = np.isfinite(probs)
+        if not finite_mask.all():
+            bad_row = int(np.flatnonzero(~finite_mask.all(axis=1))[0])
+            warnings.warn(
+                f"InferResult.probabilities contains non-finite values "
+                f"(first bad row: {bad_row}); setting macro_auc to None.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            probs = None
 
     cm = np.zeros((k, k), dtype=int)
     for t, p in zip(y, pred):
@@ -62,11 +148,11 @@ def compute_analysis(infer: InferResult, class_names: Optional[list[str]] = None
         }
 
     accuracy = float((y == pred).mean())
-    macro_auc = None
-    if infer.probabilities is not None:
-        macro_auc = _macro_auc(np.asarray(infer.probabilities), y, k)
+    macro_auc = _macro_auc(probs, y, k) if probs is not None else None
 
-    worst = min(per_class.items(), key=lambda kv: kv[1]["recall"])[0] if per_class else "-"
+    # Recall is undefined for a class with no samples, so it can't be the weakest.
+    evaluated = [(name, m) for name, m in per_class.items() if m["support"] > 0]
+    worst = min(evaluated, key=lambda kv: kv[1]["recall"])[0] if evaluated else "-"
     summary = (
         f"accuracy={accuracy:.3f}"
         + (f", macro_auc={macro_auc:.3f}" if macro_auc is not None else "")

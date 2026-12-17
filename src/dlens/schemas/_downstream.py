@@ -8,22 +8,43 @@ the next stage's input) and that populate the train/infer/analysis slots of an
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class DatasetRef(BaseModel):
     """A reference to an on-disk classification dataset.
 
     Files are ``<class>_*.npy`` arrays under ``root`` (one label per class name),
-    matching the layout produced by the Simulation Agent.
+    matching the layout produced by the Simulation Agent. Both classification
+    loaders reject images whose dimensions differ from ``image_shape``.
     """
 
     root: str = Field(description="Directory containing <class>_*.npy image arrays.")
-    class_names: list[str] = Field(description="Class names, in label order.")
+    class_names: list[str] = Field(min_length=1, description="Class names, in label order.")
     image_shape: tuple[int, int] = Field(description="(H, W) of each image.")
     num_samples: Optional[int] = Field(default=None, description="Total samples, if known.")
+
+    @field_validator("class_names")
+    @classmethod
+    def validate_unique_class_names(cls, class_names: list[str]) -> list[str]:
+        invalid_names = [name for name in class_names if Path(name).name != name]
+        if invalid_names:
+            raise ValueError(
+                f"class_names must contain single path component names; "
+                f"invalid: {invalid_names}"
+            )
+
+        duplicates = sorted(
+            {name for name in class_names if class_names.count(name) > 1}
+        )
+        if duplicates:
+            raise ValueError(
+                f"class_names must contain unique names; duplicates: {duplicates}"
+            )
+        return class_names
 
     @property
     def num_classes(self) -> int:

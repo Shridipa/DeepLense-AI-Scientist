@@ -3,7 +3,7 @@
 
 Builds a genuine CNN from the Model Design agent's ``ArchitectureSpec`` (a
 from-scratch ResNet — no torchvision dependency, single-channel friendly), trains
-it with the ``TrainingConfig`` hyperparameters on MPS (Apple Silicon) or CPU, and
+it with the ``TrainingConfig`` hyperparameters on CUDA, MPS (Apple Silicon), or CPU, and
 runs held-out inference from the saved checkpoint.
 
 torch is imported lazily so the framework (and the offline test suite) works
@@ -21,6 +21,7 @@ import numpy as np
 
 from dlens.schemas._downstream import DatasetRef, InferResult, TrainResult
 from dlens.schemas._model_design import ArchitectureSpec, TrainingConfig
+from dlens.tools._npy import load_npy
 
 _BLOCKS_BY_NAME = {"resnet18": (2, 2, 2, 2), "resnet34": (3, 4, 6, 3)}
 
@@ -39,8 +40,21 @@ def _require_torch():
 
 
 def _device(torch):
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
+    """Select best available device: CUDA -> MPS -> CPU."""
+    try:
+        if hasattr(torch, "cuda") and torch.cuda.is_available():
+            return torch.device("cuda")
+    except Exception:
+        pass
+    try:
+        if (
+            hasattr(torch, "backends")
+            and hasattr(torch.backends, "mps")
+            and torch.backends.mps.is_available()
+        ):
+            return torch.device("mps")
+    except Exception:
+        pass
     return torch.device("cpu")
 
 
@@ -50,7 +64,8 @@ def build_model(arch: ArchitectureSpec, dropout: float = 0.0):
     * ``resnet`` — BasicBlock ResNet; stages from ``depths``/``widths`` (falls back
       to the named preset, e.g. resnet18/resnet34, with classic widths).
     * ``cnn``    — VGG-like plain convnet: ``depths[i]`` 3x3 convs at ``widths[i]``
-      channels per stage, maxpool between stages.
+      channels per stage, followed by 2x2 max-pooling after every stage
+      (including the final stage).
     * ``vit``, ``mlpmixer``, ``hybrid``, ``equivariant`` — delegated to
       ``dlens.tools._arch_families``; see that module for how depths/widths map.
 
@@ -144,16 +159,78 @@ def _load_images(ref: DatasetRef) -> tuple[np.ndarray, np.ndarray]:
     xs: list[np.ndarray] = []
     ys: list[int] = []
     for label, name in enumerate(ref.class_names):
-        for fp in sorted(glob.glob(os.path.join(ref.root, f"{name}_*.npy"))):
-            item = np.load(fp, allow_pickle=True)
+        name_prefix = os.path.normcase(f"{name}_")
+        longer_prefixes = tuple(
+            os.path.normcase(f"{other}_")
+            for other in ref.class_names
+            if os.path.normcase(other).startswith(name_prefix)
+        )
+        for fp in sorted(glob.glob(os.path.join(glob.escape(ref.root), f"{glob.escape(name)}_*.npy"))):
+            if os.path.normcase(os.path.basename(fp)).startswith(longer_prefixes):
+                continue
+            item = load_npy(fp)
             if item.dtype == object:  # official axion files store [image, axion_mass]
                 item = np.asarray(item[0])
-            xs.append(item.astype(np.float32))
+            if item.shape != ref.image_shape:
+                raise ValueError(f"{fp}: expected shape {ref.image_shape}, got {item.shape}")
+            # A finite float64 pixel can overflow when converted to float32.
+            with np.errstate(over="ignore"):
+                image = item.astype(np.float32)
+            if not np.isfinite(image).all():
+                raise ValueError(f"{fp}: image contains non-finite pixels")
+            xs.append(image)
             ys.append(label)
     if not xs:
         raise RuntimeError(f"No .npy samples under {ref.root!r} for {ref.class_names}.")
     x = np.stack(xs)[:, None, :, :]
     return x, np.asarray(ys, dtype=np.int64)
+
+
+def _normalize_images(images: np.ndarray, mean: float, std: float) -> np.ndarray:
+    with np.errstate(over="raise"):
+        try:
+            return (images - mean) / std
+        except FloatingPointError:
+            # Centering can overflow even when the final normalized values fit.
+            return ((images.astype(np.float64) - mean) / std).astype(np.float32)
+
+
+def _validate_input_shape(arch: ArchitectureSpec, dataset: DatasetRef) -> None:
+    from dlens.schemas._model_design import ArchFamily
+
+    if (
+        arch.family in (ArchFamily.VIT, ArchFamily.MLPMIXER)
+        and tuple(arch.input_shape) != tuple(dataset.image_shape)
+    ):
+        raise ValueError(
+            f"{arch.family.value} architecture.input_shape {tuple(arch.input_shape)} "
+            f"does not match dataset.image_shape {tuple(dataset.image_shape)}"
+        )
+
+
+def _build_optimizer(torch, model, config: TrainingConfig):
+    """Build the PyTorch optimizer configured on ``TrainingConfig``."""
+    kwargs = {"lr": config.learning_rate, "weight_decay": config.weight_decay}
+    if config.optimizer == "adamw":
+        return torch.optim.AdamW(model.parameters(), **kwargs)
+    if config.optimizer == "adam":
+        return torch.optim.Adam(model.parameters(), **kwargs)
+    if config.optimizer == "sgd":
+        return torch.optim.SGD(model.parameters(), momentum=0.9, **kwargs)
+    raise ValueError(
+        f"Unsupported optimizer {config.optimizer!r}; expected one of 'adamw', 'adam', 'sgd'."
+    )
+
+
+def _build_scheduler(torch, optimizer, config: TrainingConfig):
+    """Build the PyTorch learning-rate scheduler configured on ``TrainingConfig``."""
+    if config.lr_scheduler == "cosine":
+        return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.epochs)
+    if config.lr_scheduler == "none":
+        return None
+    raise ValueError(
+        f"Unsupported lr_scheduler {config.lr_scheduler!r}; expected 'cosine' or 'none'."
+    )
 
 
 class TorchTrainBackend:
@@ -180,6 +257,20 @@ class TorchTrainBackend:
     def train(
         self, dataset: DatasetRef, architecture: ArchitectureSpec, config: TrainingConfig
     ) -> TrainResult:
+        if architecture.num_classes is None:
+            architecture = architecture.model_copy(update={"num_classes": dataset.num_classes})
+        elif architecture.num_classes != dataset.num_classes:
+            raise ValueError(
+                f"architecture.num_classes ({architecture.num_classes}) does not match "
+                f"dataset.num_classes ({dataset.num_classes})"
+            )
+        _validate_input_shape(architecture, dataset)
+        if config.loss != "cross_entropy":
+            raise ValueError(
+                "TorchTrainBackend only supports 'cross_entropy' loss for classification "
+                f"(got {config.loss!r})."
+            )
+
         torch = _require_torch()
         from torch import nn
         from torch.utils.data import DataLoader, TensorDataset
@@ -189,33 +280,70 @@ class TorchTrainBackend:
         # not by initialization/shuffling noise.
         torch.manual_seed(self._seed)
         x, y = _load_images(dataset)
-        mean, std = float(x.mean()), float(x.std() or 1.0)
-        x = (x - mean) / std
+        counts = np.bincount(y, minlength=dataset.num_classes)
+        missing = [
+            name for name, count in zip(dataset.class_names, counts)
+            if count == 0
+        ]
+        if missing:
+            raise RuntimeError(
+                f"No samples found under {dataset.root!r} "
+                f"for class(es) {missing}."
+            )
 
         # Early stopping: hold out a seeded 10% slice of TRAIN (never touches val/).
         # Tied to the same seed, so a given seed pairs identical splits across the
         # architectures being compared.
         es_x = es_y = None
         if config.early_stop_patience > 0:
+            n_total = len(y)
+            n_hold = max(1, n_total // 10)
+            if n_total - n_hold < 1:
+                raise ValueError(
+                    f"Early stopping requires at least 2 training samples after the "
+                    f"10% holdout split (got {n_total} sample(s), holdout={n_hold})."
+                )
             rng = np.random.default_rng(self._seed)
-            idx = rng.permutation(len(y))
-            n_hold = max(1, len(y) // 10)
+            idx = rng.permutation(n_total)
             hold, keep = idx[:n_hold], idx[n_hold:]
             es_x, es_y = x[hold], y[hold]
             x, y = x[keep], y[keep]
+            counts = np.bincount(y, minlength=dataset.num_classes)
+            missing = [
+                name for name, count in zip(dataset.class_names, counts)
+                if count == 0
+            ]
+            if missing:
+                raise RuntimeError(
+                    "No training samples remain after the holdout split "
+                    f"for class(es) {missing}."
+                )
+
+        # Preserve the float32 statistics used by published runs when finite.
+        with np.errstate(over="ignore", invalid="ignore"):
+            mean, std = float(x.mean()), float(x.std())
+        if not (np.isfinite(mean) and np.isfinite(std)):
+            mean, std = float(x.mean(dtype=np.float64)), float(x.std(dtype=np.float64))
+        std = std or 1.0
+        x = _normalize_images(x, mean, std)
+        if es_x is not None:
+            es_x = _normalize_images(es_x, mean, std)
 
         model = _build_resnet(architecture, dropout=config.dropout).to(device)
-        opt = torch.optim.AdamW(
-            model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay
-        )
+        opt = _build_optimizer(torch, model, config)
+        # BatchNorm can't train on a one-sample batch (#227): drop a single-sample
+        # last batch, but only when at least one full batch remains.
+        single_last = len(y) % config.batch_size == 1
+        if single_last and len(y) < config.batch_size:
+            raise ValueError(
+                f"Training needs at least 2 samples when batch_size > 1 "
+                f"(got {len(y)} training sample)."
+            )
         loader = DataLoader(
             TensorDataset(torch.from_numpy(x), torch.from_numpy(y)),
-            batch_size=config.batch_size, shuffle=True,
+            batch_size=config.batch_size, shuffle=True, drop_last=single_last,
         )
-        sched = (
-            torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=config.epochs)
-            if config.lr_scheduler == "cosine" else None
-        )
+        sched = _build_scheduler(torch, opt, config)
         loss_fn = nn.CrossEntropyLoss()
 
         def _augment(xb):
@@ -226,19 +354,21 @@ class TorchTrainBackend:
                 xb = torch.flip(xb, dims=[2])
             return torch.rot90(xb, k=int(torch.randint(0, 4, (1,))), dims=[2, 3])
 
-        def _holdout_acc() -> float:
+        def _eval_acc(xs: np.ndarray, ys: np.ndarray) -> float:
+            was_training = model.training
             model.eval()
             correct = 0
             with torch.no_grad():
-                for i in range(0, len(es_x), 256):
-                    xb = torch.from_numpy(es_x[i : i + 256]).to(device)
-                    yb = torch.from_numpy(es_y[i : i + 256]).to(device)
+                for i in range(0, len(xs), 256):
+                    xb = torch.from_numpy(xs[i : i + 256]).to(device)
+                    yb = torch.from_numpy(ys[i : i + 256]).to(device)
                     correct += int((model(xb).argmax(1) == yb).sum())
-            model.train()
-            return correct / len(es_y)
+            if was_training:
+                model.train()
+            return correct / len(ys)
 
         model.train()
-        final_loss, final_acc = 0.0, 0.0
+        final_loss = 0.0
         best_acc, best_state, since_best = -1.0, None, 0
         epochs_run = 0
         for epoch in range(config.epochs):
@@ -257,11 +387,11 @@ class TorchTrainBackend:
                 tot += len(yb)
             if sched is not None:
                 sched.step()
-            final_loss, final_acc = loss_sum / tot, correct / tot
+            final_loss, epoch_train_acc = loss_sum / tot, correct / tot
             epochs_run = epoch + 1
-            line = f"    epoch {epochs_run}/{config.epochs}  loss={final_loss:.4f}  acc={final_acc:.4f}"
+            line = f"    epoch {epochs_run}/{config.epochs}  loss={final_loss:.4f}  acc={epoch_train_acc:.4f}"
             if es_x is not None:
-                hold_acc = _holdout_acc()
+                hold_acc = _eval_acc(es_x, es_y)
                 line += f"  holdout={hold_acc:.4f}"
                 if hold_acc > best_acc + 1e-4:
                     best_acc, since_best = hold_acc, 0
@@ -274,6 +404,10 @@ class TorchTrainBackend:
                 break
         if best_state is not None:
             model.load_state_dict(best_state)
+
+        # Evaluate the final/restored checkpoint on non-augmented training inputs
+        # in eval mode so train_accuracy matches validation inference semantics.
+        eval_train_acc = _eval_acc(x, y)
 
         run_id = str(uuid.uuid4())[:8]
         out_dir = Path(self._output_root) / run_id
@@ -289,7 +423,7 @@ class TorchTrainBackend:
             },
             weights_path,
         )
-        metrics = {"train_accuracy": round(final_acc, 4), "final_loss": round(final_loss, 4)}
+        metrics = {"train_accuracy": round(eval_train_acc, 4), "final_loss": round(final_loss, 4)}
         if best_acc >= 0:
             metrics["holdout_accuracy"] = round(best_acc, 4)
         return TrainResult(
@@ -314,14 +448,21 @@ class TorchInferBackend:
         torch = _require_torch()
 
         device = torch.device(self._device_override) if self._device_override else _device(torch)
-        ckpt = torch.load(weights_path, map_location=device, weights_only=False)
+        ckpt = torch.load(weights_path, map_location=device, weights_only=True)
+        ckpt_classes = ckpt.get("class_names")
+        if ckpt_classes is not None and list(ckpt_classes) != list(dataset.class_names):
+            raise ValueError(
+                f"Dataset class_names {list(dataset.class_names)} do not match "
+                f"checkpoint class_names {list(ckpt_classes)}"
+            )
         arch = ArchitectureSpec(**ckpt["architecture"])
+        _validate_input_shape(arch, dataset)
         model = _build_resnet(arch, dropout=ckpt.get("dropout", 0.0)).to(device)
         model.load_state_dict(ckpt["state_dict"])
         model.eval()
 
         x, y = _load_images(dataset)
-        x = (x - ckpt["mean"]) / ckpt["std"]
+        x = _normalize_images(x, ckpt["mean"], ckpt["std"])
         probs_all: list[np.ndarray] = []
         with torch.no_grad():
             for i in range(0, len(x), 256):

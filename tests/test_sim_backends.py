@@ -90,6 +90,37 @@ def test_runner_writes_expected_layout(tmp_path: Path):
     assert meta["config"]["axion_mass"] == 1e-23
 
 
+def test_runner_removes_run_directory_when_backend_fails(tmp_path: Path):
+    error = RuntimeError("simulation failed")
+
+    class FailingBackend:
+        name = "failing"
+
+        def generate(self, config):
+            raise error
+
+    with pytest.raises(RuntimeError, match="simulation failed") as exc_info:
+        execute_simulation(_cfg(), backend=FailingBackend(), output_root=tmp_path,
+                           make_preview=False)
+
+    assert exc_info.value is error
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_runner_removes_run_directory_when_backend_returns_no_images(tmp_path: Path):
+    class EmptyBackend:
+        name = "empty"
+
+        def generate(self, config):
+            return []
+
+    with pytest.raises(RuntimeError, match="^Backend returned no images\\.$"):
+        execute_simulation(_cfg(), backend=EmptyBackend(), output_root=tmp_path,
+                           make_preview=False)
+
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_mock_center_jitter_is_independent_in_x_and_y():
     # Regression (PR #8 review): cx/cy used the same normal deviate, so the
     # ring centre only ever moved along the diagonal.
@@ -134,3 +165,54 @@ def test_runner_run_id_collision_is_explicit(tmp_path: Path, monkeypatch):
     out = execute_simulation(_cfg(), backend=MockBackend(seed=0), output_root=tmp_path,
                              make_preview=False)
     assert out.run_id != "deadbeef" and (tmp_path / out.run_id).is_dir()
+
+
+@pytest.fixture
+def svg_backend():
+    """Switch matplotlib to a non-Agg backend for the test, then restore the original."""
+    matplotlib = pytest.importorskip("matplotlib")
+    import matplotlib.pyplot as plt
+
+    original = matplotlib.get_backend()
+    plt.close("all")
+    matplotlib.use("svg")
+    try:
+        yield matplotlib
+    finally:
+        plt.close("all")
+        matplotlib.use(original)
+
+
+def test_preview_leaves_matplotlib_backend_unchanged(tmp_path: Path, svg_backend):
+    # Regression (#231): _write_preview called matplotlib.use("Agg"), switching the
+    # backend for the whole process, so a notebook's later plt.show() showed nothing.
+    out = execute_simulation(_cfg(num_images=2), backend=MockBackend(seed=0),
+                             output_root=tmp_path, make_preview=True)
+    assert svg_backend.get_backend() == "svg"
+    assert (Path(out.output_dir) / "preview.png").is_file()
+
+
+def test_preview_leaves_no_open_pyplot_figures(tmp_path: Path, svg_backend):
+    import matplotlib.pyplot as plt
+
+    execute_simulation(_cfg(num_images=2), backend=MockBackend(seed=0),
+                       output_root=tmp_path, make_preview=True)
+    assert plt.get_fignums() == []
+
+
+def test_failed_preview_leaves_no_open_pyplot_figures(tmp_path: Path, svg_backend, monkeypatch):
+    # Regression (#231): when saving failed, plt.close(fig) was skipped and the
+    # figure stayed open in pyplot's figure manager.
+    import matplotlib.pyplot as plt
+    from matplotlib.figure import Figure
+
+    def fail(self, *args, **kwargs):
+        raise RuntimeError("savefig failed")
+
+    monkeypatch.setattr(Figure, "savefig", fail)
+    out = execute_simulation(_cfg(num_images=2), backend=MockBackend(seed=0),
+                             output_root=tmp_path, make_preview=True)
+    assert plt.get_fignums() == []
+    # The run itself still succeeds; only the preview is skipped.
+    assert (Path(out.output_dir) / "metadata.json").is_file()
+    assert not (Path(out.output_dir) / "preview.png").exists()
